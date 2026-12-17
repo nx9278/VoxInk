@@ -1,0 +1,64 @@
+name: Assemble VoxInk v1.5.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-join:
+    if: github.repository_id == '1500718035' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: nx9278/VoxInk
+      RELEASE: '486431834'
+      TAG: v1.5.1
+      PACKAGE: VoxInk-1.5.1-Windows-x64.7z
+      MANIFEST_HASH: c066c58c578a50b8a64f2319f77f1139d1d41bd24777fa992d210f3a14e8c3a7
+      PACKAGE_HASH: b9678aff7fb64050747bf41770320cc59a4c2b7fd50eb46e57647b544f6706cd
+    steps:
+      - name: Verify the draft and download the 20 numbered volumes
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/releases/$RELEASE" > draft.json
+          jq -e --arg tag "$TAG" '.draft and .tag_name == $tag' draft.json >/dev/null
+          download_asset() {
+            local file="$1" id
+            id=$(jq -er --arg file "$file" '.assets[] | select(.name == $file and .state == "uploaded") | .id' draft.json)
+            for attempt in 1 2 3; do
+              if gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$id" > "$file"; then
+                return 0
+              fi
+              sleep 3
+            done
+            return 1
+          }
+          download_asset SHA256SUMS.txt
+          echo "$MANIFEST_HASH  SHA256SUMS.txt" | sha256sum -c -
+          for i in {001..020}; do
+            download_asset "$PACKAGE.$i"
+          done
+          sha256sum --strict -c SHA256SUMS.txt
+      - name: Assemble, verify and attach the portable package to the draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat "$PACKAGE".{001..020} > "$PACKAGE"
+          echo "$PACKAGE_HASH  $PACKAGE" | sha256sum -c -
+          test "$(stat -c %s "$PACKAGE")" = 2089041717
+          gh api "repos/$REPO/releases/$RELEASE" | jq -e --arg tag "$TAG" '.draft and .tag_name == $tag' >/dev/null
+          printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
+            curl --fail --silent --show-error --request POST --upload-file "$PACKAGE" \
+              --header @- --header 'Content-Type: application/octet-stream' \
+              --output uploaded.json \
+              "https://uploads.github.com/repos/$REPO/releases/$RELEASE/assets?name=$PACKAGE"
+          gh api "repos/$REPO/releases/$RELEASE" |
+            jq -e --arg name "$PACKAGE" --arg hash "sha256:$PACKAGE_HASH" '
+              .draft and any(.assets[];
+                .name == $name and .state == "uploaded" and
+                .size == 2089041717 and .digest == $hash)' >/dev/null
+
